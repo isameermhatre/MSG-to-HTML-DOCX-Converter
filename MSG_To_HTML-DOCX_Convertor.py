@@ -2,32 +2,160 @@
 import argparse
 import html
 import re
+import shutil
 import sys
+import tkinter as tk
 from pathlib import Path
-from datetime import datetime
+from tkinter import filedialog, messagebox
 
 import extract_msg
 from docx import Document
+from langdetect import detect_langs, DetectorFactory
+from langdetect.lang_detect_exception import LangDetectException
 
 
 # ============================================================
 # SETTINGS
 # ============================================================
 
-# Existing HTML/DOCX files will not be overwritten.
-# If a filename already exists, the script creates (2), (3), etc.
+MANUAL_SORT_FOLDER = "Manual_Sort"
+
+MINIMUM_TEXT_LENGTH = 40
+MINIMUM_CONFIDENCE = 0.80
+MINIMUM_CONFIDENCE_GAP = 0.15
+
 OVERWRITE_EXISTING = False
 
-# Folders to exclude from automatic processing.
-EXCLUDED_FOLDERS = {"manual_sort"}
+DetectorFactory.seed = 0
+
+
+# ============================================================
+# LANGUAGE TO LOCALE MAPPING
+# ============================================================
+
+LANGUAGE_TO_LOCALE = {
+    "af": "af-ZA",
+    "ar": "ar-SA",
+    "bg": "bg-BG",
+    "bn": "bn-BD",
+    "ca": "ca-ES",
+    "cs": "cs-CZ",
+    "da": "da-DK",
+    "de": "de-DE",
+    "el": "el-GR",
+    "en": "en-US",
+    "et": "et-EE",
+    "fi": "fi-FI",
+    "fil": "fil-PH",
+    "fr": "fr-FR",
+    "ga": "ga-IE",
+    "he": "he-IL",
+    "hi": "hi-IN",
+    "hr": "hr-HR",
+    "hu": "hu-HU",
+    "id": "id-ID",
+    "is": "is-IS",
+    "it": "it-IT",
+    "ja": "ja-JP",
+    "ko": "ko-KR",
+    "lt": "lt-LT",
+    "lv": "lv-LV",
+    "mk": "mk-MK",
+    "ml": "ml-IN",
+    "mr": "mr-IN",
+    "ms": "ms-MY",
+    "mt": "mt-MT",
+    "nl": "nl-NL",
+    "no": "nb-NO",
+    "pl": "pl-PL",
+    "pt": "pt-BR",
+    "ro": "ro-RO",
+    "ru": "ru-RU",
+    "sk": "sk-SK",
+    "sl": "sl-SI",
+    "sq": "sq-AL",
+    "sv": "sv-SE",
+    "sw": "sw-KE",
+    "ta": "ta-IN",
+    "te": "te-IN",
+    "th": "th-TH",
+    "tr": "tr-TR",
+    "uk": "uk-UA",
+    "ur": "ur-PK",
+    "vi": "vi-VN",
+    "zh-cn": "zh-CN",
+    "zh-tw": "zh-TW",
+    "zh-hans": "zh-CN",
+    "zh-hant": "zh-TW",
+}
+
+
+# ============================================================
+# LANGUAGE NAMES
+# ============================================================
+
+LANGUAGE_NAMES = {
+    "af": "Afrikaans",
+    "ar": "Arabic",
+    "bg": "Bulgarian",
+    "bn": "Bengali",
+    "ca": "Catalan",
+    "cs": "Czech",
+    "da": "Danish",
+    "de": "German",
+    "el": "Greek",
+    "en": "English",
+    "et": "Estonian",
+    "fi": "Finnish",
+    "fil": "Filipino",
+    "fr": "French",
+    "ga": "Irish",
+    "he": "Hebrew",
+    "hi": "Hindi",
+    "hr": "Croatian",
+    "hu": "Hungarian",
+    "id": "Indonesian",
+    "is": "Icelandic",
+    "it": "Italian",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "lt": "Lithuanian",
+    "lv": "Latvian",
+    "mk": "Macedonian",
+    "ml": "Malayalam",
+    "mr": "Marathi",
+    "ms": "Malay",
+    "mt": "Maltese",
+    "nl": "Dutch",
+    "no": "Norwegian",
+    "pl": "Polish",
+    "pt": "Portuguese-Brazil",
+    "ro": "Romanian",
+    "ru": "Russian",
+    "sk": "Slovak",
+    "sl": "Slovenian",
+    "sq": "Albanian",
+    "sv": "Swedish",
+    "sw": "Swahili",
+    "ta": "Tamil",
+    "te": "Telugu",
+    "th": "Thai",
+    "tr": "Turkish",
+    "uk": "Ukrainian",
+    "ur": "Urdu",
+    "vi": "Vietnamese",
+    "zh-cn": "Chinese Simplified",
+    "zh-tw": "Chinese Traditional",
+    "zh-hans": "Chinese Simplified",
+    "zh-hant": "Chinese Traditional",
+}
 
 
 # ============================================================
 # GENERAL HELPERS
 # ============================================================
 
-def decode_html(content):
-    """Decode Outlook HTML content safely."""
+def decode_content(content):
 
     if content is None:
         return ""
@@ -35,7 +163,8 @@ def decode_html(content):
     if isinstance(content, str):
         return content
 
-    if isinstance(content, (bytes, bytearray)):
+    if isinstance(content, bytes):
+
         for encoding in ("utf-8-sig", "utf-8", "cp1252"):
             try:
                 return content.decode(encoding)
@@ -47,302 +176,274 @@ def decode_html(content):
     return str(content)
 
 
-def safe_filename(subject):
-    """Create a Windows-compatible filename."""
+def safe_filename(filename):
 
-    filename = re.sub(r'[\\/:*?"<>|]', "_", str(subject or ""))
+    filename = str(filename or "Untitled")
 
-    filename = filename.strip().rstrip(".")
+    filename = re.sub(r'[<>:"/\\|?*]', "_", filename)
+    filename = re.sub(r"\s+", " ", filename)
+    filename = filename.strip(" .")
 
     if not filename:
-        filename = "No subject available"
+        filename = "Untitled"
 
-    reserved = {
+    reserved_names = {
         "CON", "PRN", "AUX", "NUL",
         *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10))
+        *(f"LPT{i}" for i in range(1, 10)),
     }
 
-    if filename.split(".")[0].upper() in reserved:
+    if filename.upper() in reserved_names:
         filename = "_" + filename
 
-    # Avoid excessively long filenames.
-    return filename[:150].rstrip(" .")
+    return filename[:150]
 
 
-def get_unique_output_path(folder, filename):
-    """Return a path that does not overwrite an existing file."""
+def get_unique_base_path(folder, filename):
 
-    original = Path(filename)
+    folder = Path(folder)
+    filename = safe_filename(filename)
+
+    base_path = folder / filename
 
     if OVERWRITE_EXISTING:
-        return folder / filename
-
-    candidate = folder / filename
-
-    if not candidate.exists():
-        return candidate
+        return base_path
 
     counter = 2
 
-    while True:
-        new_name = f"{original.stem} ({counter}){original.suffix}"
-        candidate = folder / new_name
-
-        if not candidate.exists():
-            return candidate
-
+    while any(
+        base_path.with_suffix(extension).exists()
+        for extension in (".msg", ".html", ".docx")
+    ):
+        base_path = folder / f"{filename} ({counter})"
         counter += 1
 
-
-def format_sent_date(sent_date):
-    """Format Outlook sent date."""
-
-    if not sent_date:
-        return ""
-
-    if isinstance(sent_date, datetime):
-        return sent_date.strftime("%A, %B %d, %Y %I:%M %p")
-
-    return str(sent_date)
+    return base_path
 
 
 # ============================================================
-# EMAIL METADATA
+# LANGUAGE DETECTION
 # ============================================================
 
-def get_email_metadata(message):
-    """Extract Outlook email header information."""
+def detect_email_language(subject, plain_body, html_body):
 
-    return {
-        "From": str(getattr(message, "sender", "") or ""),
-        "Sent": format_sent_date(getattr(message, "date", "")),
-        "To": str(getattr(message, "to", "") or ""),
-        "Subject": str(getattr(message, "subject", "") or "")
-    }
+    subject = decode_content(subject)
+    plain_body = decode_content(plain_body)
+    html_body = decode_content(html_body)
 
+    if plain_body.strip():
+        body_for_detection = plain_body
+    else:
+        body_for_detection = re.sub(
+            r"<[^>]+>",
+            " ",
+            html_body
+        )
 
-def create_email_header(metadata):
-    """Generate Outlook-style email metadata HTML."""
+    combined_text = f"{subject}\n{body_for_detection}"
 
-    rows = []
-
-    for label, value in metadata.items():
-        safe_value = html.escape(str(value or ""))
-
-        rows.append(f"""
-        <tr>
-            <td style="
-                font-family: Arial, sans-serif;
-                font-size: 13px;
-                font-weight: bold;
-                padding: 2px 10px 2px 5px;
-                white-space: nowrap;
-                vertical-align: top;
-            ">{html.escape(label)}:</td>
-
-            <td style="
-                font-family: Arial, sans-serif;
-                font-size: 13px;
-                padding: 2px 5px;
-                vertical-align: top;
-                word-break: break-word;
-            ">{safe_value}</td>
-        </tr>
-        """)
-
-    return f"""
-    <table cellpadding="0" cellspacing="0"
-           style="
-               width: 100%;
-               border-collapse: collapse;
-               margin-bottom: 25px;
-               font-family: Arial, sans-serif;
-           ">
-        {''.join(rows)}
-    </table>
-    """
-
-
-# ============================================================
-# HTML GENERATION
-# ============================================================
-
-def add_header_to_html(content, metadata):
-    """Insert the metadata header before the original email body."""
-
-    header = create_email_header(metadata)
-
-    if not content:
-        content = "<p>No HTML email body found.</p>"
-
-    # Existing HTML document with a body tag.
-    body_match = re.search(
-        r"<body\b[^>]*>",
-        content,
-        flags=re.IGNORECASE
+    combined_text = re.sub(
+        r"https?://\S+|www\.\S+",
+        " ",
+        combined_text
     )
 
-    if body_match:
-        position = body_match.end()
+    combined_text = re.sub(
+        r"\s+",
+        " ",
+        combined_text
+    ).strip()
+
+    if len(combined_text) < MINIMUM_TEXT_LENGTH:
+        return None, None, 0.0, "Not enough text for detection"
+
+    try:
+
+        predictions = detect_langs(combined_text)
+
+        if not predictions:
+            return None, None, 0.0, "No language detected"
+
+        best = predictions[0]
+
+        language_code = best.lang.lower()
+        confidence = float(best.prob)
+
+        second_confidence = (
+            float(predictions[1].prob)
+            if len(predictions) > 1
+            else 0.0
+        )
+
+        confidence_gap = confidence - second_confidence
+
+        if confidence < MINIMUM_CONFIDENCE:
+            return (
+                language_code,
+                LANGUAGE_NAMES.get(language_code, language_code),
+                confidence,
+                "Low detection confidence"
+            )
+
+        if confidence_gap < MINIMUM_CONFIDENCE_GAP:
+            return (
+                language_code,
+                LANGUAGE_NAMES.get(language_code, language_code),
+                confidence,
+                "Multiple possible languages"
+            )
+
+        if language_code not in LANGUAGE_TO_LOCALE:
+            return (
+                language_code,
+                LANGUAGE_NAMES.get(language_code, language_code),
+                confidence,
+                "No regional locale mapping available"
+            )
+
+        if LANGUAGE_TO_LOCALE[language_code] is None:
+            return (
+                language_code,
+                LANGUAGE_NAMES.get(language_code, language_code),
+                confidence,
+                "Regional locale is uncertain"
+            )
 
         return (
-            content[:position]
-            + "\n"
-            + header
-            + "\n"
-            + content[position:]
+            language_code,
+            LANGUAGE_NAMES.get(language_code, language_code),
+            confidence,
+            None
         )
 
-    # Full HTML document without a body tag.
-    html_match = re.search(
-        r"<html\b[^>]*>",
-        content,
-        flags=re.IGNORECASE
-    )
+    except LangDetectException:
+        return None, None, 0.0, "Language detection failed"
 
-    if html_match:
-        head_end = re.search(
-            r"</head\s*>",
-            content,
-            flags=re.IGNORECASE
-        )
-
-        if head_end:
-            position = head_end.end()
-
-            content = (
-                content[:position]
-                + "\n<body>\n"
-                + header
-                + "\n"
-                + content[position:]
-            )
-        else:
-            position = html_match.end()
-
-            content = (
-                content[:position]
-                + "\n<body>\n"
-                + header
-                + "\n"
-                + content[position:]
-            )
-
-        # Add a closing body tag if one is missing.
-        if not re.search(r"</body\s*>", content, re.IGNORECASE):
-            html_end = re.search(
-                r"</html\s*>",
-                content,
-                flags=re.IGNORECASE
-            )
-
-            if html_end:
-                position = html_end.start()
-                content = content[:position] + "\n</body>\n" + content[position:]
-            else:
-                content += "\n</body>"
-
-        return content
-
-    # HTML fragment: wrap it in a complete HTML document.
-    return f"""<!DOCTYPE html>
-<html>
-<head>
-<meta charset="UTF-8">
-<title>Email</title>
-</head>
-<body>
-{header}
-{content}
-</body>
-</html>"""
-
-
-def create_html(content, metadata, output_path):
-    """Create HTML with metadata and original email body."""
-
-    final_html = add_header_to_html(content, metadata)
-
-    output_path.write_text(
-        final_html,
-        encoding="utf-8"
-    )
+    except Exception as error:
+        return None, None, 0.0, str(error)
 
 
 # ============================================================
-# DOCX GENERATION
+# HTML CONVERSION
+# ============================================================
+
+def create_html(metadata, html_body, plain_body, output_path):
+
+    html_body = decode_content(html_body)
+    plain_body = decode_content(plain_body)
+
+    if html_body.strip():
+
+        output_path.write_text(
+            html_body,
+            encoding="utf-8"
+        )
+
+    else:
+
+        fallback_html = (
+            "<pre>"
+            + html.escape(plain_body)
+            + "</pre>"
+        )
+
+        output_path.write_text(
+            fallback_html,
+            encoding="utf-8"
+        )
+
+
+# ============================================================
+# DOCX CONVERSION
 # ============================================================
 
 def create_docx(subject, output_path):
-    """Create DOCX containing only the email subject."""
 
     document = Document()
 
     document.add_paragraph(
-        subject or "No subject available"
+        decode_content(subject).strip()
     )
 
     document.save(output_path)
 
 
 # ============================================================
-# MSG PROCESSING
+# PROCESS ONE MSG FILE
 # ============================================================
 
-def process_msg(msg_path):
-    """Convert one MSG file into HTML and DOCX."""
+def process_msg(msg_path, input_folder):
 
-    message = None
+    msg = None
+    html_path = None
+    docx_path = None
 
     try:
+
         print(f"\nProcessing: {msg_path.name}")
 
-        message = extract_msg.Message(str(msg_path))
+        msg = extract_msg.Message(str(msg_path))
 
-        subject = str(
-            getattr(message, "subject", "") or "No subject available"
+        subject = decode_content(
+            getattr(msg, "subject", "")
+        ).strip()
+
+        plain_body = decode_content(
+            getattr(msg, "body", "")
         )
 
-        metadata = get_email_metadata(message)
-
-        # Extract original HTML body.
-        body_html = decode_html(
-            getattr(message, "htmlBody", None)
+        html_body = decode_content(
+            getattr(msg, "htmlBody", "")
         )
 
-        # Fallback to plain text if HTML is unavailable.
-        if not body_html:
-            plain_body = str(
-                getattr(message, "body", "") or ""
+        language_code, language_name, confidence, reason = (
+            detect_email_language(
+                subject,
+                plain_body,
+                html_body
+            )
+        )
+
+        if language_code and not reason:
+
+            locale = LANGUAGE_TO_LOCALE[language_code]
+            destination_folder = input_folder / locale
+
+            print(
+                f"Detected: {language_name} ({locale}) "
+                f"| Confidence: {confidence:.2%}"
             )
 
-            body_html = (
-                "<pre>"
-                + html.escape(plain_body)
-                + "</pre>"
+        else:
+
+            destination_folder = (
+                input_folder / MANUAL_SORT_FOLDER
             )
 
-        # HTML filename is based on the original MSG filename.
-        html_filename = msg_path.stem + ".html"
+            print(
+                f"Manual sorting required: "
+                f"{reason or 'Language not identified'}"
+            )
 
-        html_path = get_unique_output_path(
-            msg_path.parent,
-            html_filename
+        destination_folder.mkdir(
+            parents=True,
+            exist_ok=True
         )
+
+        base_path = get_unique_base_path(
+            destination_folder,
+            msg_path.stem
+        )
+
+        html_path = base_path.with_suffix(".html")
+        docx_path = base_path.with_suffix(".docx")
+        msg_destination = base_path.with_suffix(".msg")
 
         create_html(
-            body_html,
-            metadata,
+            None,
+            html_body,
+            plain_body,
             html_path
-        )
-
-        # DOCX filename is based on the email subject.
-        docx_filename = safe_filename(subject) + ".docx"
-
-        docx_path = get_unique_output_path(
-            msg_path.parent,
-            docx_filename
         )
 
         create_docx(
@@ -350,156 +451,180 @@ def process_msg(msg_path):
             docx_path
         )
 
-        print(f"HTML created: {html_path.name}")
-        print(f"DOCX created: {docx_path.name}")
+        msg.close()
+        msg = None
+
+        shutil.move(
+            str(msg_path),
+            str(msg_destination)
+        )
+
+        print("HTML created successfully.")
+        print("DOCX created successfully.")
+        print("Status: SUCCESS")
 
         return True
 
     except Exception as error:
-        print(f"ERROR processing {msg_path.name}: {error}")
-        return False
 
-    finally:
-        if message is not None:
+        print(f"[ERROR] {msg_path.name}")
+        print(f"        {error}")
+        print("        Original MSG was not intentionally deleted.")
+
+        if msg is not None:
             try:
-                message.close()
+                msg.close()
             except Exception:
                 pass
 
+        for output_file in (html_path, docx_path):
 
-# ============================================================
-# LANGUAGE FOLDER DISCOVERY
-# ============================================================
+            if output_file and output_file.exists():
+                try:
+                    output_file.unlink()
+                except Exception:
+                    pass
 
-def find_language_folders(root_folder):
-    """
-    If the selected folder itself contains MSG files,
-    process it as one folder.
-
-    Otherwise, process its immediate subfolders containing MSG files.
-    """
-
-    direct_msg_files = [
-        file for file in root_folder.iterdir()
-        if file.is_file() and file.suffix.lower() == ".msg"
-    ]
-
-    if direct_msg_files:
-        return [root_folder]
-
-    language_folders = []
-
-    for folder in sorted(
-        root_folder.iterdir(),
-        key=lambda path: path.name.lower()
-    ):
-        if not folder.is_dir():
-            continue
-
-        if folder.name.lower() in EXCLUDED_FOLDERS:
-            print(f"Skipping excluded folder: {folder.name}")
-            continue
-
-        has_msg_files = any(
-            file.is_file() and file.suffix.lower() == ".msg"
-            for file in folder.iterdir()
-        )
-
-        if has_msg_files:
-            language_folders.append(folder)
-
-    return language_folders
+        return False
 
 
 # ============================================================
-# MAIN
+# MAIN PROGRAM WITH FOLDER SELECTION WINDOW
 # ============================================================
 
 def main():
 
-    parser = argparse.ArgumentParser(
-        description="Convert MSG files into HTML and DOCX across language folders."
-    )
+    root = tk.Tk()
+    root.withdraw()
 
-    parser.add_argument(
-        "folder",
-        nargs="?",
-        default=".",
-        help="Parent folder containing language folders, or one language folder."
-    )
+    try:
 
-    args = parser.parse_args()
+        parser = argparse.ArgumentParser(
+            description="MSG Language Sorter and Converter"
+        )
 
-    root_folder = Path(
-        args.folder
-    ).expanduser().resolve()
+        parser.add_argument(
+            "input_folder",
+            nargs="?",
+            help="Folder containing MSG files."
+        )
 
-    if not root_folder.exists() or not root_folder.is_dir():
-        print(f"Invalid folder: {root_folder}")
-        sys.exit(1)
+        args = parser.parse_args()
 
-    language_folders = find_language_folders(root_folder)
+        
+        # If a folder path is supplied, use it.
+        # Otherwise, open the folder-selection window.
 
-    if not language_folders:
-        print("No language folders containing MSG files were found.")
-        return
+        if args.input_folder:
 
-    print("\nOUTLOOK MSG CONVERTER - VERSION 4")
-    print("=" * 55)
-    print(f"Root folder: {root_folder}")
-    print(f"Language folders found: {len(language_folders)}")
-    print(f"Overwrite existing files: {OVERWRITE_EXISTING}")
-    print("=" * 55)
+            selected_folder = args.input_folder
 
-    total_files = 0
-    total_success = 0
-    total_failed = 0
+        else:
 
-    for language_folder in language_folders:
+            selected_folder = filedialog.askdirectory(
+                title="Select Folder Containing MSG Emails",
+                mustexist=True
+            )
 
+            if not selected_folder:
+                messagebox.showinfo(
+                    "MSG Converter",
+                    "No folder selected. Conversion cancelled."
+                )
+                return
+
+        # Clean and validate the selected folder path.
+        selected_folder = str(selected_folder).strip().strip('"')
+        input_folder = Path(selected_folder)
+
+        if not input_folder.is_dir():
+
+            messagebox.showerror(
+                "MSG Converter - Folder Error",
+                f"The selected folder could not be accessed:\n\n"
+                f"{str(input_folder)!r}\n\n"
+                "Please select the folder containing your MSG files."
+            )
+            return
+
+        # Find MSG files directly inside the selected folder.
         msg_files = sorted(
-            [
-                file for file in language_folder.iterdir()
-                if file.is_file() and file.suffix.lower() == ".msg"
-            ],
-            key=lambda path: path.name.lower()
+            (
+                file for file in input_folder.iterdir()
+                if file.is_file()
+                and file.suffix.lower() == ".msg"
+            ),
+            key=lambda file: file.name.lower()
         )
 
         if not msg_files:
-            continue
 
-        print(f"\n\nLANGUAGE FOLDER: {language_folder.name}")
-        print("-" * 55)
+            messagebox.showinfo(
+                "MSG Converter",
+                "No MSG files were found in the selected folder."
+            )
+            return
+
+        print("=" * 55)
+        print("OUTLOOK MSG LANGUAGE SORTER AND CONVERTER")
+        print("=" * 55)
+
+        print(f"Input folder: {input_folder}")
         print(f"MSG files found: {len(msg_files)}")
 
-        folder_success = 0
-        folder_failed = 0
+        successful = 0
+        failed = 0
 
-        for msg_file in msg_files:
 
-            if process_msg(msg_file):
-                folder_success += 1
+        for msg_path in msg_files:
+
+            result = process_msg(
+                msg_path,
+                input_folder
+            )
+
+            if result:
+                successful += 1
             else:
-                folder_failed += 1
+                failed += 1
 
-        total_files += len(msg_files)
-        total_success += folder_success
-        total_failed += folder_failed
+        summary = (
+            f"Conversion completed!\n\n"
+            f"Total MSG files: {len(msg_files)}\n"
+            f"Successful: {successful}\n"
+            f"Failed: {failed}\n\n"
+            f"Output location:\n{input_folder}"
+        )
 
-        print(f"\nFolder summary: {language_folder.name}")
-        print(f"Successful: {folder_success}")
-        print(f"Failed: {folder_failed}")
+        if failed == 0:
 
-    print("\n\nFINAL CONVERSION SUMMARY")
-    print("=" * 55)
-    print(f"Language folders processed: {len(language_folders)}")
-    print(f"Total MSG files: {total_files}")
-    print(f"Successful conversions: {total_success}")
-    print(f"Failed conversions: {total_failed}")
-    print("=" * 55)
+            messagebox.showinfo(
+                "MSG Converter - Completed",
+                summary
+            )
 
-    print("\nConversion completed.")
+        else:
 
+            messagebox.showwarning(
+                "MSG Converter - Completed with Errors",
+                summary
+            )
+
+    except Exception as error:
+
+        messagebox.showerror(
+            "MSG Converter - Error",
+            f"An unexpected error occurred:\n\n{error}"
+        )
+
+    finally:
+
+        root.destroy()
+
+
+# ============================================================
+# PROGRAM ENTRY POINT
+# ============================================================
 
 if __name__ == "__main__":
     main()
